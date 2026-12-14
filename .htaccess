@@ -1,0 +1,20 @@
+Options -Indexes
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # Protect config and cache internals
+    RewriteRule ^cache/ - [F,L]
+    RewriteRule ^config\.php$ - [F,L]
+
+    # Route clean friendly URLs -> index.php?page=...
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_FILENAME} !-d
+    RewriteRule ^(pdh|pdl|profit-sectors|profit-hunter|candle-scanner|epm|ai-chart)/?$ index.php?page=$1 [QSA,L]
+</IfModule>
+
+<FilesMatch "\.(json|log|md)$">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+</FilesMatch>
