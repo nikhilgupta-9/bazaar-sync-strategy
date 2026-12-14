@@ -221,21 +221,19 @@ function bs_upstox_fetch_quotes(array $instrumentKeys, string $token): array {
 }
 
 /** [instrumentKey => [['date'=>'Y-m-d','high'=>f,'low'=>f], ...]] via Upstox historical day candles (concurrent). */
-function bs_upstox_fetch_day_history(array $instrumentKeys, string $token): array {
+function bs_upstox_fetch_day_history(array $instrumentKeys, string $token, int $lookbackDays = 45): array {
     $toDate = date('Y-m-d', strtotime('-1 day'));
-    $fromDate = date('Y-m-d', strtotime('-45 days'));
+    $fromDate = date('Y-m-d', strtotime("-{$lookbackDays} days"));
     $headers = ['Accept: application/json', "Authorization: Bearer $token"];
+    $cacheSuffix = sha1($toDate . '|' . $lookbackDays);
 
-    $urlToKey = [];
     $urls = [];
     foreach ($instrumentKeys as $key) {
-        $cacheFile = CACHE_DIR . '/upstox_hist_' . sha1($key . $toDate) . '.json';
+        $cacheFile = CACHE_DIR . '/upstox_hist_' . sha1($key . $cacheSuffix) . '.json';
         if (is_file($cacheFile) && (time() - filemtime($cacheFile)) < 4 * 3600) {
             continue; // served from per-key disk cache below
         }
-        $url = 'https://api.upstox.com/v2/historical-candle/' . rawurlencode($key) . "/day/$toDate/$fromDate";
-        $urls[] = $url;
-        $urlToKey[$url] = $key;
+        $urls[] = 'https://api.upstox.com/v2/historical-candle/' . rawurlencode($key) . "/day/$toDate/$fromDate";
     }
 
     $bodies = $urls ? bs_curl_multi_get($urls, $headers, 10, 8) : [];
@@ -243,7 +241,7 @@ function bs_upstox_fetch_day_history(array $instrumentKeys, string $token): arra
 
     $out = [];
     foreach ($instrumentKeys as $key) {
-        $cacheFile = CACHE_DIR . '/upstox_hist_' . sha1($key . $toDate) . '.json';
+        $cacheFile = CACHE_DIR . '/upstox_hist_' . sha1($key . $cacheSuffix) . '.json';
         $url = 'https://api.upstox.com/v2/historical-candle/' . rawurlencode($key) . "/day/$toDate/$fromDate";
         $body = $bodies[$url] ?? null;
 
@@ -252,7 +250,12 @@ function bs_upstox_fetch_day_history(array $instrumentKeys, string $token): arra
             $candles = is_array($json['data']['candles'] ?? null) ? $json['data']['candles'] : [];
             $bars = [];
             foreach ($candles as $c) {
-                $bars[] = ['date' => substr((string) ($c[0] ?? ''), 0, 10), 'high' => (float) ($c[2] ?? 0), 'low' => (float) ($c[3] ?? 0)];
+                $bars[] = [
+                    'date' => substr((string) ($c[0] ?? ''), 0, 10),
+                    'high' => (float) ($c[2] ?? 0),
+                    'low' => (float) ($c[3] ?? 0),
+                    'close' => (float) ($c[4] ?? 0),
+                ];
             }
             if ($bars) {
                 @file_put_contents($cacheFile, json_encode($bars), LOCK_EX);
@@ -266,6 +269,21 @@ function bs_upstox_fetch_day_history(array $instrumentKeys, string $token): arra
         }
     }
     return $out;
+}
+
+/** % change from `price` vs. the close of the nearest bar at-or-before today - $daysBack. */
+function bs_return_pct(array $bars, float $price, int $daysBack): float {
+    if (!$bars) return 0.0;
+    $cutoff = date('Y-m-d', strtotime("-{$daysBack} days"));
+    $candidates = array_filter($bars, fn($b) => $b['date'] <= $cutoff);
+    if (!$candidates) {
+        usort($bars, fn($a, $b) => $a['date'] <=> $b['date']);
+        $ref = $bars[0]['close'];
+    } else {
+        usort($candidates, fn($a, $b) => $b['date'] <=> $a['date']); // nearest first
+        $ref = $candidates[0]['close'];
+    }
+    return $ref > 0 ? round((($price - $ref) / $ref) * 100, 2) : 0.0;
 }
 
 /** Ports server/utils/smcProMath.js's computeMultiTimeframeLevels for a single symbol's day bars. */
@@ -404,6 +422,200 @@ function bs_standalone_fallback_pdhpdl(): ?array {
     ];
 }
 
+// --- Upstox-backed standalone Profit Sectors / Profit Hunter ---
+// NSE direct (bs_nse_fetch_indices) is blocked from most shared-hosting IPs
+// (NSE's anti-bot/Cloudflare layer), which is why that path 502s even though
+// it needs no token — confirmed by this returning [] from Hostinger. Upstox's
+// documented API has no such IP blocking, so these two use the same
+// token-backed path as PDH/PDL above instead.
+const BS_SECTOR_INDEX_KEYS = [
+    ['key' => 'NIFTY_50', 'label' => 'NIFTY 50', 'category' => 'Broad Market', 'upstox' => 'NSE_INDEX|Nifty 50'],
+    ['key' => 'NIFTY_BANK', 'label' => 'NIFTY BANK', 'category' => 'Sectoral', 'upstox' => 'NSE_INDEX|Nifty Bank'],
+    ['key' => 'NIFTY_IT', 'label' => 'NIFTY IT', 'category' => 'Sectoral', 'upstox' => 'NSE_INDEX|Nifty IT'],
+    ['key' => 'NIFTY_AUTO', 'label' => 'NIFTY AUTO', 'category' => 'Sectoral', 'upstox' => 'NSE_INDEX|Nifty Auto'],
+    ['key' => 'NIFTY_FMCG', 'label' => 'NIFTY FMCG', 'category' => 'Sectoral', 'upstox' => 'NSE_INDEX|Nifty FMCG'],
+    ['key' => 'NIFTY_PHARMA', 'label' => 'NIFTY PHARMA', 'category' => 'Sectoral', 'upstox' => 'NSE_INDEX|Nifty Pharma'],
+    ['key' => 'NIFTY_METAL', 'label' => 'NIFTY METAL', 'category' => 'Sectoral', 'upstox' => 'NSE_INDEX|Nifty Metal'],
+    ['key' => 'NIFTY_REALTY', 'label' => 'NIFTY REALTY', 'category' => 'Sectoral', 'upstox' => 'NSE_INDEX|Nifty Realty'],
+    ['key' => 'NIFTY_ENERGY', 'label' => 'NIFTY ENERGY', 'category' => 'Sectoral', 'upstox' => 'NSE_INDEX|Nifty Energy'],
+    ['key' => 'NIFTY_FINANCIAL_SERVICES', 'label' => 'NIFTY FINANCIAL SERVICES', 'category' => 'Sectoral', 'upstox' => 'NSE_INDEX|Nifty Fin Service'],
+    ['key' => 'NIFTY_MEDIA', 'label' => 'NIFTY MEDIA', 'category' => 'Sectoral', 'upstox' => 'NSE_INDEX|Nifty Media'],
+    ['key' => 'NIFTY_PSU_BANK', 'label' => 'NIFTY PSU BANK', 'category' => 'Sectoral', 'upstox' => 'NSE_INDEX|Nifty PSU Bank'],
+    ['key' => 'NIFTY_PVT_BANK', 'label' => 'NIFTY PVT BANK', 'category' => 'Sectoral', 'upstox' => 'NSE_INDEX|Nifty Pvt Bank'],
+    ['key' => 'NIFTY_HEALTHCARE', 'label' => 'NIFTY HEALTHCARE', 'category' => 'Sectoral', 'upstox' => 'NSE_INDEX|NIFTY HEALTHCARE'],
+    ['key' => 'NIFTY_CONSUMPTION', 'label' => 'NIFTY CONSUMPTION', 'category' => 'Thematic', 'upstox' => 'NSE_INDEX|Nifty Consumption'],
+    ['key' => 'NIFTY_INFRA', 'label' => 'NIFTY INFRA', 'category' => 'Thematic', 'upstox' => 'NSE_INDEX|Nifty Infra'],
+    ['key' => 'NIFTY_COMMODITIES', 'label' => 'NIFTY COMMODITIES', 'category' => 'Thematic', 'upstox' => 'NSE_INDEX|Nifty Commodities'],
+    ['key' => 'NIFTY_OIL_GAS', 'label' => 'NIFTY OIL & GAS', 'category' => 'Sectoral', 'upstox' => 'NSE_INDEX|NIFTY OIL AND GAS'],
+    ['key' => 'NIFTY_CONSR_DURBL', 'label' => 'NIFTY CONSR DURABLES', 'category' => 'Sectoral', 'upstox' => 'NSE_INDEX|NIFTY CONSR DURBL'],
+    ['key' => 'SENSEX', 'label' => 'SENSEX', 'category' => 'Broad Market', 'upstox' => 'BSE_INDEX|SENSEX'],
+    ['key' => 'NIFTY_MIDCAP_100', 'label' => 'NIFTY MIDCAP 100', 'category' => 'Broad Market', 'upstox' => 'NSE_INDEX|NIFTY MIDCAP 100'],
+    ['key' => 'NIFTY_CHEMICALS', 'label' => 'NIFTY CHEMICALS', 'category' => 'Thematic', 'upstox' => 'NSE_INDEX|Nifty Chemicals'],
+    ['key' => 'NIFTY_DEFENCE', 'label' => 'NIFTY DEFENCE', 'category' => 'Thematic', 'upstox' => 'NSE_INDEX|Nifty Ind Defence'],
+    ['key' => 'NIFTY_CAPITAL_MRKT', 'label' => 'NIFTY CAPITAL MARKETS', 'category' => 'Thematic', 'upstox' => 'NSE_INDEX|Nifty Capital Mkt'],
+    ['key' => 'NIFTY_SERVICES', 'label' => 'NIFTY SERVICES', 'category' => 'Sectoral', 'upstox' => 'NSE_INDEX|Nifty Serv Sector'],
+];
+
+/** Fetches live quote + 400d history for every sector index once. Shared by sector_performance + profit_hunter. */
+function bs_upstox_sector_snapshot(string $token): array {
+    $keys = array_column(BS_SECTOR_INDEX_KEYS, 'upstox');
+    $quotes = bs_upstox_fetch_quotes($keys, $token);
+    $history = bs_upstox_fetch_day_history($keys, $token, 400);
+    return ['quotes' => $quotes, 'history' => $history];
+}
+
+function bs_standalone_fallback_sector_performance(): ?array {
+    $token = trim(UPSTOX_ACCESS_TOKEN);
+    if ($token === '') return null;
+
+    $snap = bs_upstox_sector_snapshot($token);
+    $sectors = [];
+    foreach (BS_SECTOR_INDEX_KEYS as $s) {
+        $q = $snap['quotes'][$s['upstox']] ?? null;
+        $bars = $snap['history'][$s['upstox']] ?? [];
+        if (!$q || $q['last_price'] === null) continue;
+
+        $price = (float) $q['last_price'];
+        $prevClose = (float) ($q['ohlc']['close'] ?? $price);
+        $change = (float) ($q['net_change'] ?? ($price - $prevClose));
+        $pChange = $prevClose > 0 ? round(($change / $prevClose) * 100, 2) : 0;
+
+        $sectors[] = [
+            'key' => $s['key'],
+            'label' => $s['label'],
+            'short' => $s['label'],
+            'category' => $s['category'],
+            'price' => round($price, 2),
+            'change' => round($change, 2),
+            'pChange' => $pChange,
+            'tradeDate' => date('Y-m-d'),
+            'isLive' => true,
+            'returns' => [
+                '1D' => $pChange,
+                '1W' => $bars ? bs_return_pct($bars, $price, 7) : $pChange,
+                '1M' => $bars ? bs_return_pct($bars, $price, 30) : $pChange,
+                '3M' => $bars ? bs_return_pct($bars, $price, 90) : $pChange,
+                '6M' => $bars ? bs_return_pct($bars, $price, 182) : $pChange,
+                '1Y' => $bars ? bs_return_pct($bars, $price, 365) : $pChange,
+            ],
+            'source' => 'upstox_standalone_php',
+        ];
+    }
+
+    if (!$sectors) return null;
+    return [
+        'status' => 'success',
+        'mode' => 'live',
+        'requestedDate' => '',
+        'resolvedDate' => date('Y-m-d'),
+        'availableDates' => [],
+        'timestamp' => gmdate('c'),
+        'sectors' => $sectors,
+    ];
+}
+
+function bs_standalone_fallback_profit_hunter(): ?array {
+    $token = trim(UPSTOX_ACCESS_TOKEN);
+    if ($token === '') return null;
+
+    $snap = bs_upstox_sector_snapshot($token);
+    $calcHighDist = fn($lvl, $price) => $lvl > 0 ? round((($lvl - $price) / $lvl) * 100, 2) : 0;
+    $calcLowDist = fn($lvl, $price) => $lvl > 0 ? round((($price - $lvl) / $lvl) * 100, 2) : 0;
+
+    $sectors = [];
+    foreach (BS_SECTOR_INDEX_KEYS as $s) {
+        $q = $snap['quotes'][$s['upstox']] ?? null;
+        $bars = $snap['history'][$s['upstox']] ?? [];
+        if (!$q || $q['last_price'] === null || !$bars) continue;
+
+        $mtf = bs_compute_multi_timeframe_levels($bars);
+        $pdh = (float) ($mtf['prevDay']['pdh'] ?? 0);
+        $pdl = (float) ($mtf['prevDay']['pdl'] ?? 0);
+        if (!($pdh > 0) || !($pdl > 0)) continue;
+        $pwh = (float) ($mtf['prevWeek']['pwh'] ?? $pdh);
+        $pwl = (float) ($mtf['prevWeek']['pwl'] ?? $pdl);
+        $pmh = (float) ($mtf['prevMonth']['pmh'] ?? $pwh);
+        $pml = (float) ($mtf['prevMonth']['pml'] ?? $pwl);
+
+        $price = (float) $q['last_price'];
+        $prevClose = (float) ($q['ohlc']['close'] ?? $price);
+        $change = (float) ($q['net_change'] ?? ($price - $prevClose));
+        $pChange = $prevClose > 0 ? round(($change / $prevClose) * 100, 2) : 0;
+
+        $sectors[] = [
+            'id' => $s['key'],
+            'symbol' => $s['key'],
+            'label' => $s['label'],
+            'shortName' => $s['label'],
+            'category' => $s['category'],
+            'price' => round($price, 2),
+            'change' => round($change, 2),
+            'pChange' => $pChange,
+            'pdh' => round($pdh, 2), 'pdl' => round($pdl, 2),
+            'distFromPdh' => $calcHighDist($pdh, $price), 'distFromPdl' => $calcLowDist($pdl, $price),
+            'crossedAbovePdh' => $price > $pdh, 'crossedBelowPdl' => $price < $pdl,
+            'pwh' => round($pwh, 2), 'pwl' => round($pwl, 2),
+            'crossedAbovePwh' => $price > $pwh, 'crossedBelowPwl' => $price < $pwl,
+            'pmh' => round($pmh, 2), 'pml' => round($pml, 2),
+            'crossedAbovePmh' => $price > $pmh, 'crossedBelowPml' => $price < $pml,
+            'constituents' => [],
+        ];
+    }
+
+    if (!$sectors) return null;
+    return [
+        'status' => 'success',
+        'timestamp' => gmdate('c'),
+        'latestPrevDate' => date('Y-m-d', strtotime('-1 day')),
+        'summary' => ['total' => count($sectors)],
+        'sectors' => $sectors,
+    ];
+}
+
+/** Best-effort constituent list for the "sector_stocks" drawer, matched from the curated PDH/PDL stock universe by category name. */
+function bs_standalone_fallback_sector_stocks(string $sectorKeyOrLabel): ?array {
+    $token = trim(UPSTOX_ACCESS_TOKEN);
+    if ($token === '') return null;
+
+    $needle = strtoupper(str_replace('_', ' ', $sectorKeyOrLabel));
+    $matchedCategories = [];
+    foreach (array_unique(array_values(BS_PDHPDL_STOCKS)) as $cat) {
+        if (str_contains($needle, strtoupper($cat)) || str_contains(strtoupper($cat), $needle)) {
+            $matchedCategories[] = $cat;
+        }
+    }
+    if (!$matchedCategories) return ['status' => 'success', 'stocks' => []]; // no fuzzy match — empty, not an error
+
+    $symbols = array_keys(array_filter(BS_PDHPDL_STOCKS, fn($cat) => in_array($cat, $matchedCategories, true)));
+    $keyMap = bs_upstox_resolve_equity_keys($symbols);
+    if (!$keyMap) return null;
+
+    $quotes = bs_upstox_fetch_quotes(array_values($keyMap), $token);
+    $history = bs_upstox_fetch_day_history(array_values($keyMap), $token);
+
+    $stocks = [];
+    foreach ($keyMap as $sym => $key) {
+        $q = $quotes[$key] ?? null;
+        if (!$q || $q['last_price'] === null) continue;
+        $bars = $history[$key] ?? [];
+        $mtf = $bars ? bs_compute_multi_timeframe_levels($bars) : [];
+        $price = (float) $q['last_price'];
+        $prevClose = (float) ($q['ohlc']['close'] ?? $price);
+        $change = (float) ($q['net_change'] ?? ($price - $prevClose));
+
+        $stocks[] = [
+            'symbol' => $sym,
+            'price' => round($price, 2),
+            'change' => round($change, 2),
+            'pChange' => $prevClose > 0 ? round(($change / $prevClose) * 100, 2) : 0,
+            'pdh' => round((float) ($mtf['prevDay']['pdh'] ?? $price), 2),
+            'pdl' => round((float) ($mtf['prevDay']['pdl'] ?? $price), 2),
+        ];
+    }
+
+    return ['status' => 'success', 'stocks' => $stocks];
+}
+
 function bs_standalone_fallback(string $action, array $params): ?array {
     if (!ALLOW_DIRECT_NSE_FALLBACK) {
         return null;
@@ -413,7 +625,24 @@ function bs_standalone_fallback(string $action, array $params): ?array {
         return bs_standalone_fallback_pdhpdl();
     }
 
+    if ($action === 'sector_stocks') {
+        $sector = trim((string) ($params['sector'] ?? ''));
+        return $sector !== '' ? bs_standalone_fallback_sector_stocks($sector) : null;
+    }
+
+    if ($action === 'sector_performance') {
+        $viaUpstox = bs_standalone_fallback_sector_performance();
+        if ($viaUpstox !== null) return $viaUpstox;
+    }
+
+    if ($action === 'profit_hunter') {
+        $viaUpstox = bs_standalone_fallback_profit_hunter();
+        if ($viaUpstox !== null) return $viaUpstox;
+    }
+
     if ($action === 'sector_performance' || $action === 'profit_hunter') {
+        // NSE-direct is blocked from most shared-hosting IPs (see note above) —
+        // kept only as a last-resort second attempt when Upstox itself returned nothing.
         $indices = bs_nse_fetch_indices();
         if (empty($indices)) {
             return null;
