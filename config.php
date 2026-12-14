@@ -4,6 +4,23 @@
 
 declare(strict_types=1);
 
+// Minimal .env loader (no Composer dependency — plain shared-hosting friendly).
+// Only sets a variable if it isn't already defined in the real server environment.
+$envFile = __DIR__ . '/.env';
+if (is_readable($envFile)) {
+    foreach (file($envFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $line) {
+        $line = trim($line);
+        if ($line === '' || $line[0] === '#' || !str_contains($line, '=')) {
+            continue;
+        }
+        [$key, $value] = array_map('trim', explode('=', $line, 2));
+        $value = trim($value, "\"'");
+        if ($key !== '' && getenv($key) === false) {
+            putenv("$key=$value");
+        }
+    }
+}
+
 define('SITE_NAME', 'BazaarSync');
 define('SITE_TAGLINE', 'Live Market Analytics · PHP Shared Hosting Edition');
 

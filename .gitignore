@@ -3,3 +3,6 @@ cache/*
 !cache/.gitkeep
 .DS_Store
 *.log
+
+# Local secrets
+.env
